@@ -161,6 +161,12 @@ PLACEHOLDER_RE = re.compile(rf"\b(?:{_PREFIXES})_\d{{3,}}\b")
 # ("ehttp://", "chttp://" -- 52 in one Sentinel export), which hid the whole URL and
 # left its path plaintext. A glued character does not make it any less a URL.
 _URL_RE = re.compile(r"https?://[^\s\"'<>`|\\]+", re.IGNORECASE)
+
+
+def _in_quotes(s: str, pos: int) -> bool:
+    """True when pos sits inside a double-quoted span on its line (CSV cell, JSON string): an odd number
+    of '"' between the line start and pos. CSV's escaped "" keeps the parity."""
+    return s.count('"', s.rfind("\n", 0, pos) + 1, pos) % 2 == 1
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 # [LT] IPv4 is decided on the WHOLE dotted-number run, not on a 4-octet window: the
 # window read SNMP OIDs (1.3.6.1.4.1.9) as an IP plus junk. LogTotal's fix — "no IP if
@@ -950,8 +956,17 @@ class PrivacyVault:
         # query in plaintext around a bare placeholder.
         if Category.URL in active:
             def _url(m):
-                real = self._reveal_inner(m.group(0))
-                return m.group(0) if real is None else self._token_for(Category.URL, real)
+                # Outside quotes a comma ends the URL. In an unquoted CSV cell it can only be the delimiter,
+                # and swallowing it folded the following columns into the URL token (a 9-column row came
+                # out with 4). Inside a quoted cell / JSON string the comma is URL content and stays in the
+                # token, so "...?ids=1,2" leaves no plaintext tail. The rest of the line goes back through
+                # this pass, so a URL in the next cell is caught too.
+                s, tail = m.group(0), ""
+                cut = s.find(",")
+                if cut != -1 and not _in_quotes(m.string, m.start()):
+                    s, tail = s[:cut], _URL_RE.sub(_url, s[cut:])
+                real = self._reveal_inner(s)
+                return (s if real is None else self._token_for(Category.URL, real)) + tail
             out = _URL_RE.sub(_url, out)
             out = _SCHEMELESS_URL_RE.sub(_url, out)
 
@@ -2797,6 +2812,27 @@ def selftest() -> int:
         src.write_text("Application,Status\nHSLH999-VMTEST01,ok\n")
         code, summ = sanitize_file(sv, src, dst)
         check("sanitize-file returns 2 when the audit finds host-like names", code == 2 and "hostname-like" in summ["audit"], str(summ))
+
+        print("\n[URL in CSV cells]")
+        uv = PrivacyVault(session="urlcsv")
+        hdr = "host,status,location,redirect_host,class,vantage\n"
+        row = ('portal.example.org,302,https://login.example.net/t/oauth2/authorize?client_id=1&state=x,'
+               'login.example.net,service,"203.0.113.9 - AS64500 EXAMPLE, US"\n')
+        o = uv.protect(hdr + row)
+        cells = next(csv.reader([o.splitlines()[1]]))
+        check("unquoted URL cell does not swallow the next columns", len(cells) == 6 and cells[4] == "service", o)
+        check("unquoted URL cell still tokenised whole", cells[2].startswith("URL_") and "oauth2" not in o, o)
+        o = uv.protect(hdr + 'q.example.org,302,"https://a.example.net/x?ids=1,2",a.example.net,redirect,x\n')
+        cells = next(csv.reader([o.splitlines()[1]]))
+        check("quoted URL with a comma stays one token, no plaintext tail", len(cells) == 6 and re.fullmatch(r"URL_\d+", cells[2]), o)
+        o = uv.protect("a,https://x.example.net/p?a=1,https://y.example.net/q?b=2,z\n")
+        check("two URLs in adjacent unquoted cells are both tokenised", o.count("URL_") == 2 and "example.net" not in o and o.count(",") == 3, o)
+        o = uv.protect("see https://x.example.net/docs, then reply")
+        check("prose: trailing comma is not swallowed into the URL", ", then reply" in o and "x.example.net" not in o, o)
+        o = uv.protect('{"u": "https://x.example.net/p?a=1,2", "n": 3}')
+        check("JSON string URL with a comma stays one token", re.search(r'"u": "URL_\d+", "n": 3', o) is not None, o)
+        o = uv.protect("GET https://x.example.net/app;jsessionid=AB12CD34 200")
+        check("semicolon URL params stay inside the token", "jsessionid" not in o, o)
 
         print("\n[sanitize-file --ndjson]  2026-10-30")
         src.write_text(json.dumps({"CommandLine": 'cmd /c dir "C:\\inetpub\\wwwroot\\" & ver', "UserName": "asmith7"}) + "\n"
